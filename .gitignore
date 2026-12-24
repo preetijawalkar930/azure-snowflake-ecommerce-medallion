@@ -217,6 +217,14 @@ tempCodeRunnerFile.py
 # Marimo
 marimo/_static/
 marimo/_lsp/
+
+# Credentials & Environment Variables
+.env
+*.pem
+*.key
+secrets.json
+config.json
+credentials/
 __marimo__/
 
 # Streamlit
