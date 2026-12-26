@@ -83,3 +83,19 @@ GRANT ROLE DATA_ENGINEER_ROLE TO USER IDENTIFIER($my_user);
 GRANT ROLE ANALYST_ROLE TO USER IDENTIFIER($my_user);
 
 SHOW SCHEMAS IN DATABASE ECOMMERCE_DW;
+
+
+
+----------------------------------------------------------------------------------------------------
+-- Check what DATA_ENGINEER_ROLE can access
+SHOW GRANTS TO ROLE DATA_ENGINEER_ROLE;
+
+-- Check what ANALYST_ROLE can access (should ONLY show COMPUTE_WH, ECOMMERCE_DW, and GOLD)
+SHOW GRANTS TO ROLE ANALYST_ROLE;
+
+-- Test switching roles
+USE ROLE ANALYST_ROLE;
+SHOW SCHEMAS IN DATABASE ECOMMERCE_DW; -- Should only show GOLD (and INFORMATION_SCHEMA)
+
+-- Switch back to ACCOUNTADMIN for the next setup step
+USE ROLE ACCOUNTADMIN;
