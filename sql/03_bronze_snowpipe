@@ -26,3 +26,49 @@ COMMENT = 'Bronze raw landing table for e-commerce orders loaded via Snowpipe';
 -- 3. Verify both objects were created
 SHOW FILE FORMATS LIKE 'JSON_ECOMMERCE_FORMAT' IN SCHEMA ECOMMERCE_DW.UTIL;
 DESC TABLE ECOMMERCE_DW.BRONZE.ORDERS_RAW;
+
+-- ============================================================================
+-- S12: Create Snowpipe for Event-Driven Auto-Ingest
+-- ============================================================================
+
+USE ROLE ACCOUNTADMIN;
+USE DATABASE ECOMMERCE_DW;
+
+-- 1. Create the Snowpipe in the BRONZE schema
+CREATE OR REPLACE PIPE ECOMMERCE_DW.BRONZE.ORDERS_PIPE
+  AUTO_INGEST = TRUE
+  INTEGRATION = 'AZURE_ECOMMERCE_NOTIFY_INT'
+  COMMENT = 'Auto-ingests raw JSON orders from ADLS Gen2 via Event Grid queue'
+AS
+COPY INTO ECOMMERCE_DW.BRONZE.ORDERS_RAW (RAW_PAYLOAD, FILENAME, INGESTED_AT)
+FROM (
+  SELECT
+    $1,
+    METADATA$FILENAME,
+    CURRENT_TIMESTAMP()
+  FROM @ECOMMERCE_DW.UTIL.ECOMMERCE_ORDERS_STAGE
+)
+FILE_FORMAT = (FORMAT_NAME = 'ECOMMERCE_DW.UTIL.JSON_ECOMMERCE_FORMAT');
+
+-- 2. Grant ownership/operate rights to DATA_ENGINEER_ROLE (optional best practice)
+GRANT MONITOR, OPERATE ON PIPE ECOMMERCE_DW.BRONZE.ORDERS_PIPE TO ROLE DATA_ENGINEER_ROLE;
+
+-- 3. Verify the pipe is created and RUNNING
+SELECT SYSTEM$PIPE_STATUS('ECOMMERCE_DW.BRONZE.ORDERS_PIPE');
+
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+-- 1. Check Snowpipe status (look at executionState & lastIngestedFilePath)
+SELECT SYSTEM$PIPE_STATUS('ECOMMERCE_DW.BRONZE.ORDERS_PIPE');
+
+-- 2. Check the copy history for orders_day1.json
+SELECT *
+FROM TABLE(INFORMATION_SCHEMA.COPY_HISTORY(
+  TABLE_NAME => 'ECOMMERCE_DW.BRONZE.ORDERS_RAW',
+  START_TIME => DATEADD(HOURS, -1, CURRENT_TIMESTAMP())
+));
+
+-- 3. Count rows in BRONZE.ORDERS_RAW (Should be 5,000!)
+SELECT COUNT(*) AS TOTAL_ROWS FROM ECOMMERCE_DW.BRONZE.ORDERS_RAW;
+
+-- 4. Preview the loaded JSON payloads and metadata
+SELECT * FROM ECOMMERCE_DW.BRONZE.ORDERS_RAW LIMIT 10;
