@@ -1,0 +1,28 @@
+-- ============================================================================
+-- 03_bronze_snowpipe.sql
+-- Purpose: Create JSON File Format and Bronze Raw VARIANT Table
+-- ============================================================================
+
+USE ROLE DATA_ENGINEER_ROLE;
+USE WAREHOUSE COMPUTE_WH;
+USE DATABASE ECOMMERCE_DW;
+
+-- 1. Create JSON File Format in the UTIL schema
+-- STRIP_OUTER_ARRAY = TRUE splits the outer JSON array into individual rows
+CREATE OR REPLACE FILE FORMAT ECOMMERCE_DW.UTIL.JSON_ECOMMERCE_FORMAT
+  TYPE = 'JSON'
+  STRIP_OUTER_ARRAY = TRUE
+  IGNORE_UTF8_ERRORS = TRUE
+  COMMENT = 'JSON format for e-commerce order arrays from ADLS Gen2';
+
+-- 2. Create the Raw Landing Table in the BRONZE schema
+CREATE OR REPLACE TABLE ECOMMERCE_DW.BRONZE.ORDERS_RAW (
+  RAW_PAYLOAD  VARIANT        COMMENT 'Raw untouched JSON order record',
+  FILENAME     VARCHAR        COMMENT 'Source file name from ADLS Gen2 stage',
+  INGESTED_AT  TIMESTAMP_LTZ  DEFAULT CURRENT_TIMESTAMP() COMMENT 'Timestamp when row was ingested'
+)
+COMMENT = 'Bronze raw landing table for e-commerce orders loaded via Snowpipe';
+
+-- 3. Verify both objects were created
+SHOW FILE FORMATS LIKE 'JSON_ECOMMERCE_FORMAT' IN SCHEMA ECOMMERCE_DW.UTIL;
+DESC TABLE ECOMMERCE_DW.BRONZE.ORDERS_RAW;
