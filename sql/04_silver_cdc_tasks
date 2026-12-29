@@ -33,3 +33,175 @@ SELECT
   RAW_PAYLOAD
 FROM ECOMMERCE_DW.BRONZE.ORDERS_STREAM
 LIMIT 10;
+
+--select * from ECOMMERCE_DW.BRONZE.ORDERS_STREAM
+
+
+
+-- ============================================================================
+-- S14: Build Silver Table, Flatten JSON, Deduplicate & MERGE
+-- ============================================================================
+
+USE ROLE DATA_ENGINEER_ROLE;
+USE WAREHOUSE COMPUTE_WH;
+USE DATABASE ECOMMERCE_DW;
+
+-- 1. Create the clean, typed Silver table (grain: one row per order_id + sku)
+CREATE TABLE IF NOT EXISTS ECOMMERCE_DW.SILVER.ORDER_ITEMS (
+  ORDER_ID       VARCHAR        NOT NULL,
+  SKU            VARCHAR        NOT NULL,
+  CUSTOMER_ID    VARCHAR,
+  ORDER_TS       TIMESTAMP_NTZ,
+  STATUS         VARCHAR,
+  QTY            INTEGER,
+  UNIT_PRICE     NUMBER(10, 2),
+  LINE_TOTAL     NUMBER(12, 2),
+  SOURCE_FILE    VARCHAR,
+  INGESTED_AT    TIMESTAMP_LTZ,
+  UPDATED_AT     TIMESTAMP_LTZ  DEFAULT CURRENT_TIMESTAMP(),
+  CONSTRAINT PK_ORDER_ITEMS PRIMARY KEY (ORDER_ID, SKU)
+)
+COMMENT = 'Cleaned, flattened, and deduplicated e-commerce order line items';
+
+-- 2. MERGE from BRONZE.ORDERS_STREAM into SILVER.ORDER_ITEMS
+MERGE INTO ECOMMERCE_DW.SILVER.ORDER_ITEMS AS target
+USING (
+  SELECT
+    s.RAW_PAYLOAD:order_id::VARCHAR           AS ORDER_ID,
+    f.value:sku::VARCHAR                      AS SKU,
+    s.RAW_PAYLOAD:customer_id::VARCHAR        AS CUSTOMER_ID,
+    s.RAW_PAYLOAD:order_ts::TIMESTAMP_NTZ     AS ORDER_TS,
+    UPPER(s.RAW_PAYLOAD:status::VARCHAR)      AS STATUS,
+    f.value:qty::INTEGER                      AS QTY,
+    f.value:price::NUMBER(10, 2)              AS UNIT_PRICE,
+    (f.value:qty::INTEGER * f.value:price::NUMBER(10, 2)) AS LINE_TOTAL,
+    s.FILENAME                                AS SOURCE_FILE,
+    s.INGESTED_AT                             AS INGESTED_AT
+  FROM ECOMMERCE_DW.BRONZE.ORDERS_STREAM AS s,
+  LATERAL FLATTEN(input => s.RAW_PAYLOAD:items) AS f
+  WHERE s.METADATA$ACTION = 'INSERT'
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY s.RAW_PAYLOAD:order_id::VARCHAR, f.value:sku::VARCHAR
+    ORDER BY s.RAW_PAYLOAD:order_ts::TIMESTAMP_NTZ DESC, s.INGESTED_AT DESC
+  ) = 1
+) AS src
+ON target.ORDER_ID = src.ORDER_ID
+AND target.SKU = src.SKU
+
+WHEN MATCHED AND src.ORDER_TS >= target.ORDER_TS THEN
+  UPDATE SET
+    target.CUSTOMER_ID = src.CUSTOMER_ID,
+    target.ORDER_TS    = src.ORDER_TS,
+    target.STATUS      = src.STATUS,
+    target.QTY         = src.QTY,
+    target.UNIT_PRICE  = src.UNIT_PRICE,
+    target.LINE_TOTAL  = src.LINE_TOTAL,
+    target.SOURCE_FILE = src.SOURCE_FILE,
+    target.INGESTED_AT = src.INGESTED_AT,
+    target.UPDATED_AT  = CURRENT_TIMESTAMP()
+
+WHEN NOT MATCHED THEN
+  INSERT (
+    ORDER_ID, SKU, CUSTOMER_ID, ORDER_TS, STATUS,
+    QTY, UNIT_PRICE, LINE_TOTAL, SOURCE_FILE, INGESTED_AT, UPDATED_AT
+  )
+  VALUES (
+    src.ORDER_ID, src.SKU, src.CUSTOMER_ID, src.ORDER_TS, src.STATUS,
+    src.QTY, src.UNIT_PRICE, src.LINE_TOTAL, src.SOURCE_FILE, src.INGESTED_AT, CURRENT_TIMESTAMP()
+  );
+
+---validation
+
+-- 1. Check total flattened line items & distinct orders (distinct orders should be 5,000!)
+SELECT
+  COUNT(*) AS TOTAL_LINE_ITEMS,
+  COUNT(DISTINCT ORDER_ID) AS UNIQUE_ORDERS
+FROM ECOMMERCE_DW.SILVER.ORDER_ITEMS;
+
+-- 2. Confirm the stream was CONSUMED (should now return FALSE and 0 rows!)
+SELECT SYSTEM$STREAM_HAS_DATA('ECOMMERCE_DW.BRONZE.ORDERS_STREAM') AS HAS_DATA;
+
+-- 3. Preview clean, flattened Silver rows
+SELECT * FROM ECOMMERCE_DW.SILVER.ORDER_ITEMS LIMIT 10;
+
+
+-- ============================================================================
+-- S15: Automate Bronze -> Silver with a Conditional Snowflake Task
+-- ============================================================================
+
+USE ROLE ACCOUNTADMIN;
+USE DATABASE ECOMMERCE_DW;
+
+-- 1. Ensure DATA_ENGINEER_ROLE can execute tasks (best practice)
+GRANT EXECUTE TASK ON ACCOUNT TO ROLE DATA_ENGINEER_ROLE;
+
+-- 2. Create the Conditional Task in the SILVER schema
+CREATE OR REPLACE TASK ECOMMERCE_DW.SILVER.PROCESS_ORDERS_TASK
+  WAREHOUSE = COMPUTE_WH
+  SCHEDULE = '2 MINUTE'
+  COMMENT = 'Incrementally flattens, deduplicates, and merges new orders from Bronze to Silver'
+WHEN
+  SYSTEM$STREAM_HAS_DATA('ECOMMERCE_DW.BRONZE.ORDERS_STREAM')
+AS
+MERGE INTO ECOMMERCE_DW.SILVER.ORDER_ITEMS AS target
+USING (
+  SELECT
+    s.RAW_PAYLOAD:order_id::VARCHAR           AS ORDER_ID,
+    f.value:sku::VARCHAR                      AS SKU,
+    s.RAW_PAYLOAD:customer_id::VARCHAR        AS CUSTOMER_ID,
+    s.RAW_PAYLOAD:order_ts::TIMESTAMP_NTZ     AS ORDER_TS,
+    UPPER(s.RAW_PAYLOAD:status::VARCHAR)      AS STATUS,
+    f.value:qty::INTEGER                      AS QTY,
+    f.value:price::NUMBER(10, 2)              AS UNIT_PRICE,
+    (f.value:qty::INTEGER * f.value:price::NUMBER(10, 2)) AS LINE_TOTAL,
+    s.FILENAME                                AS SOURCE_FILE,
+    s.INGESTED_AT                             AS INGESTED_AT
+  FROM ECOMMERCE_DW.BRONZE.ORDERS_STREAM AS s,
+  LATERAL FLATTEN(input => s.RAW_PAYLOAD:items) AS f
+  WHERE s.METADATA$ACTION = 'INSERT'
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY s.RAW_PAYLOAD:order_id::VARCHAR, f.value:sku::VARCHAR
+    ORDER BY s.RAW_PAYLOAD:order_ts::TIMESTAMP_NTZ DESC, s.INGESTED_AT DESC
+  ) = 1
+) AS src
+ON target.ORDER_ID = src.ORDER_ID
+AND target.SKU = src.SKU
+
+WHEN MATCHED AND src.ORDER_TS >= target.ORDER_TS THEN
+  UPDATE SET
+    target.CUSTOMER_ID = src.CUSTOMER_ID,
+    target.ORDER_TS    = src.ORDER_TS,
+    target.STATUS      = src.STATUS,
+    target.QTY         = src.QTY,
+    target.UNIT_PRICE  = src.UNIT_PRICE,
+    target.LINE_TOTAL  = src.LINE_TOTAL,
+    target.SOURCE_FILE = src.SOURCE_FILE,
+    target.INGESTED_AT = src.INGESTED_AT,
+    target.UPDATED_AT  = CURRENT_TIMESTAMP()
+
+WHEN NOT MATCHED THEN
+  INSERT (
+    ORDER_ID, SKU, CUSTOMER_ID, ORDER_TS, STATUS,
+    QTY, UNIT_PRICE, LINE_TOTAL, SOURCE_FILE, INGESTED_AT, UPDATED_AT
+  )
+  VALUES (
+    src.ORDER_ID, src.SKU, src.CUSTOMER_ID, src.ORDER_TS, src.STATUS,
+    src.QTY, src.UNIT_PRICE, src.LINE_TOTAL, src.SOURCE_FILE, src.INGESTED_AT, CURRENT_TIMESTAMP()
+  );
+
+-- 3. Turn the task ON (tasks are created in SUSPENDED state by default)
+ALTER TASK ECOMMERCE_DW.SILVER.PROCESS_ORDERS_TASK RESUME;
+
+
+--validation
+-- 1. Check that state = 'started' (NOT 'suspended')
+SHOW TASKS LIKE 'PROCESS_ORDERS_TASK' IN SCHEMA ECOMMERCE_DW.SILVER;
+
+-- 2. Check Task run history (will show SKIPPED when stream is empty!)
+SELECT *
+FROM TABLE(INFORMATION_SCHEMA.TASK_HISTORY(
+  TASK_NAME => 'PROCESS_ORDERS_TASK',
+  SCHEDULED_TIME_RANGE_START => DATEADD(HOURS, -1, CURRENT_TIMESTAMP())
+))
+ORDER BY SCHEDULED_TIME DESC;
+
