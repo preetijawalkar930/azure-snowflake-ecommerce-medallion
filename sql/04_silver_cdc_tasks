@@ -1,0 +1,35 @@
+-- ============================================================================
+-- 04_silver_cdc_tasks.sql
+-- Purpose: Create Append-Only Stream on Bronze to capture CDC deltas
+-- ============================================================================
+
+USE ROLE DATA_ENGINEER_ROLE;
+USE WAREHOUSE COMPUTE_WH;
+USE DATABASE ECOMMERCE_DW;
+
+-- 1. Create Append-Only Stream on BRONZE.ORDERS_RAW
+-- SHOW_INITIAL_ROWS = TRUE ensures the existing 5,000 Day 1 rows are captured
+CREATE OR REPLACE STREAM ECOMMERCE_DW.BRONZE.ORDERS_STREAM
+  ON TABLE ECOMMERCE_DW.BRONZE.ORDERS_RAW
+  APPEND_ONLY = TRUE
+  SHOW_INITIAL_ROWS = TRUE
+  COMMENT = 'Append-only CDC stream tracking newly ingested JSON orders in Bronze';
+
+-- 2. Verify the stream metadata
+SHOW STREAMS LIKE 'ORDERS_STREAM' IN SCHEMA ECOMMERCE_DW.BRONZE;
+
+-- 3. Check if the stream currently has data ready to process (Should return TRUE)
+SELECT SYSTEM$STREAM_HAS_DATA('ECOMMERCE_DW.BRONZE.ORDERS_STREAM') AS HAS_DATA;
+
+-- 4. Count rows visible in the stream (Should be 5,000!)
+SELECT COUNT(*) AS STREAM_ROW_COUNT FROM ECOMMERCE_DW.BRONZE.ORDERS_STREAM;
+
+-- 5. Preview the stream rows + Snowflake's automatic CDC metadata columns
+SELECT
+  FILENAME,
+  METADATA$ACTION,
+  METADATA$ISUPDATE,
+  METADATA$ROW_ID,
+  RAW_PAYLOAD
+FROM ECOMMERCE_DW.BRONZE.ORDERS_STREAM
+LIMIT 10;
